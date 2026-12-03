@@ -51,6 +51,11 @@ func pairingSetCode(code string) {
 
 func pairingClearCode() { pairingSetCode("") }
 
+// pairingRegen is signalled by POST /pair/regen; the QR loop in main()
+// drops the current code and starts a fresh pairing session. Buffered so a
+// click never blocks the HTTP handler.
+var pairingRegen = make(chan struct{}, 1)
+
 // pairingUIEnabled reports whether credentials for the pairing page are set.
 func pairingUIEnabled() bool {
 	return os.Getenv("PAIR_UI_USER") != "" && os.Getenv("PAIR_UI_PASS") != ""
@@ -117,12 +122,16 @@ const pairPageHTML = `<!doctype html>
   p { color: #8696a0; max-width: 420px; line-height: 1.5; margin: 4px 16px; }
   b { color: #e9edef; }
   #status { min-height: 1.2em; color: #8696a0; font-size: 0.9rem; }
+  button { margin: 12px; padding: 10px 20px; font-size: 1rem; border: 0; border-radius: 8px;
+           background: #00a884; color: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
 </style>
 </head>
 <body>
 <h1>Link your WhatsApp</h1>
 <div class="qr"><img id="qr" alt="QR code loading…"></div>
 <div id="status">loading…</div>
+<button id="regen">Generate new QR</button>
 <p>On your phone: <b>WhatsApp → Settings → Linked Devices → Link a Device</b>, then scan this code.</p>
 <p>The code rotates automatically. Once WhatsApp shows the device as linked, you're done — this page will stop responding shortly after.</p>
 <script>
@@ -136,14 +145,22 @@ const pairPageHTML = `<!doctype html>
         img.src = URL.createObjectURL(blob);
         status.textContent = '';
       } else if (r.status === 404) {
-        status.textContent = 'waiting for a fresh code… (can take up to a minute)';
+        status.textContent = 'waiting for a fresh code… (a few seconds)';
       }
     } catch (e) {
       status.textContent = 'bridge restarting — hang on…';
     }
   }
+  const regen = document.getElementById('regen');
+  regen.addEventListener('click', async () => {
+    regen.disabled = true;
+    img.removeAttribute('src');
+    status.textContent = 'generating a new code…';
+    try { await fetch('/pair/regen', {method: 'POST'}); } catch (e) {}
+    setTimeout(() => { regen.disabled = false; refresh(); }, 3000);
+  });
   refresh();
-  setInterval(refresh, 5000);
+  setInterval(refresh, 3000);
 </script>
 </body>
 </html>
@@ -176,6 +193,17 @@ func startPairingUI(addr string) {
 		w.Header().Set("Content-Type", "image/png")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(img.PNG())
+	}))
+	mux.HandleFunc("/pair/regen", pairingBasicAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		select {
+		case pairingRegen <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/pair", http.StatusFound)
