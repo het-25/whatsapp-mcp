@@ -3137,43 +3137,59 @@ func main() {
 				continue
 			}
 
-			// Print QR code for pairing with phone
-			qrCodeShown := false
-			for evt := range qrChan {
-				if evt.Event == "code" {
-					pairingSetCode(evt.Code)
-					if !qrCodeShown {
-						fmt.Println("\nScan this QR code with your WhatsApp app:")
-						qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
-						fmt.Println("\nWaiting for QR code scan...")
-						qrCodeShown = true
+			// Print QR code for pairing with phone. Runs in a goroutine so the
+			// select below can also react to a "Generate new QR" click.
+			qrExpired := make(chan struct{})
+			go func() {
+				qrCodeShown := false
+				for evt := range qrChan {
+					if ctx.Err() != nil {
+						return // superseded by a newer pairing session
 					}
-				} else if evt.Event == "success" {
-					connected <- true
-					break
-				} else if evt.Event == "timeout" {
-					logger.Warnf("QR code timed out")
-					pairingClearCode()
-					break
+					switch evt.Event {
+					case "code":
+						pairingSetCode(evt.Code)
+						if !qrCodeShown {
+							fmt.Println("\nScan this QR code with your WhatsApp app:")
+							qrterminal.GenerateHalfBlock(evt.Code, qrterminal.L, os.Stdout)
+							fmt.Println("\nWaiting for QR code scan...")
+							qrCodeShown = true
+						}
+					case "success":
+						connected <- true
+						return
+					case "timeout":
+						logger.Warnf("QR code timed out")
+						pairingClearCode()
+						close(qrExpired)
+						return
+					}
 				}
-			}
+			}()
 
-			// Wait for connection with timeout
+			// Wait for pairing. On timeout, a manual regen, or the 5m cap, drop
+			// this session and immediately start a fresh one so /pair always
+			// has a live QR (never give up: returning here would kill the HTTP
+			// listener and the edge would serve 502 until redeploy).
+			var restartReason string
 			select {
 			case <-connected:
 				fmt.Println("\nSuccessfully connected and authenticated!")
 				goto connectionSuccess
+			case <-qrExpired:
+				restartReason = "QR expired"
+			case <-pairingRegen:
+				restartReason = "new QR requested"
 			case <-ctx.Done():
-				// Unpaired: never give up. Returning here kills the HTTP
-				// listener (pairing UI + /api + /mcp) and the edge serves 502
-				// until someone redeploys. Keep cycling QRs so /pair stays up.
-				logger.Warnf("QR not scanned within 5m — still waiting for pairing at /pair")
-				cancel()
-				client.Disconnect()
-				time.Sleep(10 * time.Second)
-				attempt--
-				continue
+				restartReason = "QR not scanned within 5m"
 			}
+			logger.Warnf("%s — generating a fresh QR at /pair", restartReason)
+			pairingClearCode()
+			cancel()
+			client.Disconnect()
+			time.Sleep(1 * time.Second)
+			attempt--
+			continue
 		} else {
 			// Already logged in, just connect
 			connErr = client.Connect()
